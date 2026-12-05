@@ -19,6 +19,25 @@ All notable changes to the KeyBeacon Zephyr module are documented here. The modu
 Because consumers pin an exact tag, publishing a new version never affects an existing build
 until that consumer bumps its `revision`.
 
+## [1.4.3] — 2026-12-05
+
+**PATCH** release — a `status = "reserved"` keymap layer no longer swallows the layers defined
+after it in the `KeymapData` (AA6) payload.
+
+### Fixed
+
+- **Layers that follow a reserved keymap child were reported as blank.** On a
+  `CONFIG_ZMK_STUDIO=y` build ZMK sizes its keymap array over every keymap child
+  (`DT_INST_FOREACH_CHILD`), so a reserved layer keeps an array slot even though it has no
+  `bindings` property — the whole row stays zeroed. The initial layer order, however, is built
+  from the status-okay children only (`load_stock_keymap_layer_ordering()`), so
+  `zmk_keymap_layer_index_to_id()` resolves one index to that empty slot and the real layers
+  after it fall outside the index space entirely. KeyBeacon now enumerates layer ids and skips
+  layers with no bindings, so AA5/AA6 report the layers that actually carry bindings. AA1's
+  active-layer index is derived from the same list, keeping the host's highlight aligned with
+  the layer list it renders.
+- Keymaps without reserved layers, and builds without ZMK Studio, are byte-for-byte unchanged.
+
 ## [1.4.0] — 2026-12-03
 
 **MINOR** release — adds a paged read path for `KeymapData` (AA6), because a single ATT attribute
