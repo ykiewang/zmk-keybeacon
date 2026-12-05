@@ -84,6 +84,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0xAA440AA5, 0xF5ED, 0x4C48, 0x84A1, 0x8062D20D3D55))
 #define KEYBEACON_DATA_UUID \
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0xAA440AA6, 0xF5ED, 0x4C48, 0x84A1, 0x8062D20D3D55))
+/* KBP 1.4 page cursor: WRITE-only 2-byte little-endian byte offset into the
+ * KeymapData payload. See the paging block below for why it exists. */
+#define KEYBEACON_CURSOR_UUID \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0xAA440AA7, 0xF5ED, 0x4C48, 0x84A1, 0x8062D20D3D55))
 #endif
 
 /* ================================================================== */
@@ -110,6 +114,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 /*   only, no CCC): appended last when KEYMAP=y, after AA4 when both  */
 /*   are enabled. Each occupies 2 attr slots (chrc decl + value).     */
 /*   No KBP_ATTR_AA5/AA6 macros needed (no notify).                   */
+/*                                                                    */
+/*   AA7 (KBP 1.4 page cursor, WRITE only, no CCC): one attr slot     */
+/*   (chrc decl + value, no CCC), appended after AA6 when KEYMAP=y.   */
+/*   No KBP_ATTR_AA7 macro needed (no notify).                        */
 /* ================================================================== */
 
 #if IS_ENABLED(CONFIG_ZMK_KEYBEACON_CONNECTIVITY)
@@ -427,6 +435,7 @@ static ssize_t link_slot_read(struct bt_conn *conn, const struct bt_gatt_attr *a
 #if IS_ENABLED(CONFIG_ZMK_KEYBEACON_KEYMAP)
 
 #include <zephyr/sys/crc.h>
+#include <zmk/matrix.h>
 #include <zmk/physical_layouts.h>
 
 struct __packed key_entry {
@@ -439,11 +448,15 @@ struct __packed key_entry {
     int16_t  ry;
 };
 
+BUILD_ASSERT(sizeof(struct key_entry) == 12, "key_entry must stay 12 bytes on the wire");
+
 struct __packed binding_entry {
     uint8_t  behavior_id;
     uint16_t param1;
     uint16_t param2;
 };
+
+BUILD_ASSERT(sizeof(struct binding_entry) == 5, "binding_entry must stay 5 bytes on the wire");
 
 enum kbp_behavior_id {
     KBP_BHV_KP           = 0x01,
@@ -482,51 +495,110 @@ static uint16_t keymap_data_len;
 static uint8_t keymap_meta_buf[256];
 static uint8_t keymap_meta_len;
 
+/* KBP 1.4 paging.
+ *
+ * A single ATT attribute value is capped at 512 octets by the Bluetooth Core
+ * Spec. `bt_gatt_attr_read`'s `offset` argument slices one read transaction; it
+ * cannot lift that ceiling. A 38-key/4-layer keymap already needs
+ * 12*38 + 5*4*38 = 1216 bytes, so the payload must be served as pages.
+ *
+ * The host writes a byte offset to AA7, then reads AA6 to get the 512-byte
+ * window starting there, repeating until a page comes back short. Hosts that
+ * never write AA7 read from offset 0, which is exactly the pre-1.4 behaviour —
+ * a partial payload rather than an error.
+ *
+ * The cursor is global (not per-connection) and is reset on disconnect. ZMK
+ * keyboards expose one active host connection at a time, so this is sufficient;
+ * two hosts reading the keymap concurrently would interleave pages. */
+#define KEYMAP_PAGE_SIZE 512
+
+static uint16_t keymap_page_offset;
+
+/* behavior_dev is the devicetree node name (DEVICE_DT_NAME falls back to
+ * DT_NODE_FULL_NAME when no `label` property exists), e.g. "key_press" or
+ * "mod_tap" — NOT the C symbol name "behavior_key_press". Exact strcmp is
+ * required: "key_press" is a suffix of "mouse_key_press", so a substring
+ * match would misclassify mouse bindings.
+ *
+ * Custom user behaviors (e.g. a hold-tap named "gif") have arbitrary node
+ * names and stay UNKNOWN; the keymap display shows "?" for those. */
 static uint8_t kbp_behavior_id_from_dev(const char *dev) {
     if (!dev) return KBP_BHV_UNKNOWN;
-    if (strstr(dev, "behavior_key_press"))       return KBP_BHV_KP;
-    if (strstr(dev, "behavior_hold_tap"))        return KBP_BHV_MT;
-    if (strstr(dev, "behavior_momentary_layer")) return KBP_BHV_MO;
-    if (strstr(dev, "behavior_to_layer"))        return KBP_BHV_TO;
-    if (strstr(dev, "behavior_toggle_layer"))    return KBP_BHV_TOG;
-    if (strstr(dev, "behavior_sticky_layer"))    return KBP_BHV_SL;
-    if (strstr(dev, "behavior_sticky_key"))      return KBP_BHV_SK;
-    if (strstr(dev, "behavior_transparent"))     return KBP_BHV_TRANS;
-    if (strstr(dev, "behavior_none"))            return KBP_BHV_NONE;
-    if (strstr(dev, "behavior_key_repeat"))      return KBP_BHV_KEY_REPEAT;
-    if (strstr(dev, "behavior_gresc"))           return KBP_BHV_GRESC;
-    if (strstr(dev, "behavior_caps_word"))       return KBP_BHV_CAPS_WORD;
-    if (strstr(dev, "behavior_key_toggle"))      return KBP_BHV_KT;
-    if (strstr(dev, "behavior_tap_dance"))       return KBP_BHV_TD;
-    if (strstr(dev, "behavior_macro"))           return KBP_BHV_MACRO;
-    if (strstr(dev, "behavior_mod_morph"))       return KBP_BHV_MOD_MORPH;
-    if (strstr(dev, "behavior_bluetooth"))       return KBP_BHV_BT;
-    if (strstr(dev, "behavior_outputs"))         return KBP_BHV_OUT;
-    if (strstr(dev, "behavior_sys_reset"))       return KBP_BHV_RESET;
-    if (strstr(dev, "behavior_bootloader"))      return KBP_BHV_BOOTLOADER;
-    if (strstr(dev, "behavior_mouse_key_press")) return KBP_BHV_MKP;
-    if (strstr(dev, "behavior_rgb_underglow"))   return KBP_BHV_RGB;
-    if (strstr(dev, "behavior_backlight"))       return KBP_BHV_BL;
-    if (strstr(dev, "behavior_ext_power"))       return KBP_BHV_EXT_POWER;
-    if (strstr(dev, "behavior_soft_off"))        return KBP_BHV_SOFT_OFF;
-    if (strstr(dev, "behavior_studio_unlock"))   return KBP_BHV_STUDIO_UNLOCK;
+    static const struct { const char *node; uint8_t id; } map[] = {
+        { "key_press",        KBP_BHV_KP },
+        { "mod_tap",          KBP_BHV_MT },
+        { "layer_tap",        KBP_BHV_LT },
+        { "momentary_layer",  KBP_BHV_MO },
+        { "to_layer",         KBP_BHV_TO },
+        { "toggle_layer",     KBP_BHV_TOG },
+        { "sticky_layer",     KBP_BHV_SL },
+        { "sticky_key",       KBP_BHV_SK },
+        { "transparent",      KBP_BHV_TRANS },
+        { "none",             KBP_BHV_NONE },
+        { "key_repeat",       KBP_BHV_KEY_REPEAT },
+        { "grave_escape",     KBP_BHV_GRESC },
+        { "caps_word",        KBP_BHV_CAPS_WORD },
+        { "key_toggle",       KBP_BHV_KT },
+        { "tap_dance",        KBP_BHV_TD },
+        { "macro_tap",        KBP_BHV_MACRO },
+        { "macro_press",      KBP_BHV_MACRO },
+        { "macro_release",    KBP_BHV_MACRO },
+        { "macro_pause_for_release", KBP_BHV_MACRO },
+        { "macro_wait_time",  KBP_BHV_MACRO },
+        { "macro_tap_time",   KBP_BHV_MACRO },
+        { "mod_morph",        KBP_BHV_MOD_MORPH },
+        { "bluetooth",        KBP_BHV_BT },
+        { "outputs",          KBP_BHV_OUT },
+        { "sysreset",         KBP_BHV_RESET },
+        { "bootload",         KBP_BHV_BOOTLOADER },
+        { "mouse_key_press",  KBP_BHV_MKP },
+        { "rgb_ug",           KBP_BHV_RGB },
+        { "bcklight",         KBP_BHV_BL },
+        { "extpower",         KBP_BHV_EXT_POWER },
+        { "z_so_off",         KBP_BHV_SOFT_OFF },
+        { "studio_unlock",    KBP_BHV_STUDIO_UNLOCK },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
+        if (strcmp(dev, map[i].node) == 0) return map[i].id;
+    }
     return KBP_BHV_UNKNOWN;
 }
 
-static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
+/* Pick the physical layout to serialize. Prefer the selected one, but only if
+ * it actually carries key coordinates; otherwise fall back to the first layout
+ * that has keys. Returns NULL when no layout exposes any keys (callers then use
+ * a synthetic linear layout of ZMK_KEYMAP_LEN keys). This keeps build_keymap_data
+ * and build_keymap_meta byte-consistent — a mismatch there produces a populated
+ * KeymapMeta with an empty KeymapData (blank viewer). */
+static const struct zmk_physical_layout *pick_keymap_layout(void) {
     struct zmk_physical_layout const *const *layouts = NULL;
     size_t layout_count = zmk_physical_layouts_get_list(&layouts);
-    int sel = zmk_physical_layouts_get_selected();
-    const struct zmk_physical_layout *layout = NULL;
-    if (sel >= 0 && (size_t)sel < layout_count && layouts) {
-        layout = layouts[sel];
+    if (!layouts || layout_count == 0) {
+        return NULL;
     }
+    int sel = zmk_physical_layouts_get_selected();
+    if (sel >= 0 && (size_t)sel < layout_count && layouts[sel] &&
+        layouts[sel]->keys_len > 0) {
+        return layouts[sel];
+    }
+    for (size_t i = 0; i < layout_count; i++) {
+        if (layouts[i] && layouts[i]->keys_len > 0) {
+            return layouts[i];
+        }
+    }
+    return NULL;
+}
+
+static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
+    const struct zmk_physical_layout *layout = pick_keymap_layout();
 
     uint8_t key_count = 0;
     uint8_t layer_count = 0;
 
-    if (layout) {
+    if (layout && layout->keys_len > 0) {
         key_count = (uint8_t)layout->keys_len;
+    } else {
+        key_count = (uint8_t)ZMK_KEYMAP_LEN;
     }
     for (zmk_keymap_layer_index_t l = 0; ; l++) {
         zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(l);
@@ -534,7 +606,8 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
         layer_count++;
     }
 
-    uint16_t data_size = (uint16_t)(10u * key_count + 5u * (uint32_t)layer_count * key_count);
+    uint16_t data_size = (uint16_t)(sizeof(struct key_entry) * key_count +
+                                    sizeof(struct binding_entry) * (uint32_t)layer_count * key_count);
     if (data_size > max_len) return 0;
 
     uint16_t off = 0;
@@ -545,8 +618,8 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
             const struct zmk_key_physical_attrs *kp = &layout->keys[k];
             ke.x  = kp->x;
             ke.y  = kp->y;
-            ke.w  = (uint8_t)(kp->width / 100);
-            ke.h  = (uint8_t)(kp->height / 100);
+            ke.w  = (uint8_t)(kp->width / 10);
+            ke.h  = (uint8_t)(kp->height / 10);
 #if IS_ENABLED(CONFIG_ZMK_PHYSICAL_LAYOUT_KEY_ROTATION)
             ke.r  = kp->r;
             ke.rx = kp->rx;
@@ -597,11 +670,11 @@ static uint8_t build_keymap_meta(uint8_t *meta_buf, const uint8_t *data_buf, uin
     uint8_t layer_count = 0;
     uint16_t key_count = 0;
 
-    struct zmk_physical_layout const *const *layouts = NULL;
-    size_t layout_count = zmk_physical_layouts_get_list(&layouts);
-    int sel = zmk_physical_layouts_get_selected();
-    if (sel >= 0 && (size_t)sel < layout_count && layouts) {
-        key_count = (uint16_t)layouts[sel]->keys_len;
+    const struct zmk_physical_layout *layout = pick_keymap_layout();
+    if (layout && layout->keys_len > 0) {
+        key_count = (uint16_t)layout->keys_len;
+    } else {
+        key_count = (uint16_t)ZMK_KEYMAP_LEN;
     }
 
     for (zmk_keymap_layer_index_t l = 0; ; l++) {
@@ -636,20 +709,78 @@ static uint8_t build_keymap_meta(uint8_t *meta_buf, const uint8_t *data_buf, uin
     return off;
 }
 
-static void build_keymap_payload(void) {
-    keymap_data_len = build_keymap_data(keymap_data_buf, CONFIG_ZMK_KEYBEACON_KEYMAP_MAX_BYTES);
-    keymap_meta_len = build_keymap_meta(keymap_meta_buf, keymap_data_buf, keymap_data_len);
+static bool keymap_payload_built = false;
+
+static void ensure_keymap_payload(void) {
+    if (!keymap_payload_built) {
+        keymap_data_len = build_keymap_data(keymap_data_buf, CONFIG_ZMK_KEYBEACON_KEYMAP_MAX_BYTES);
+        keymap_meta_len = build_keymap_meta(keymap_meta_buf, keymap_data_buf, keymap_data_len);
+        keymap_payload_built = true;
+    }
 }
 
 static ssize_t read_keymap_meta(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 void *buf, uint16_t len, uint16_t offset) {
+    ensure_keymap_payload();
     return bt_gatt_attr_read(conn, attr, buf, len, offset, keymap_meta_buf, keymap_meta_len);
 }
 
 static ssize_t read_keymap_data(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 void *buf, uint16_t len, uint16_t offset) {
-    return bt_gatt_attr_read(conn, attr, buf, len, offset, keymap_data_buf, keymap_data_len);
+    ensure_keymap_payload();
+
+    uint16_t start = keymap_page_offset;
+    if (start > keymap_data_len) {
+        start = keymap_data_len;
+    }
+    uint16_t remaining = (uint16_t)(keymap_data_len - start);
+    uint16_t page_len = MIN(remaining, (uint16_t)KEYMAP_PAGE_SIZE);
+
+    /* `offset` here is the ATT-level blob offset *within the page*; the payload
+     * offset already moved to `start` via the AA7 write. Hosts that let
+     * CoreBluetooth / BlueZ issue Read Blob requests get the whole page. */
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, keymap_data_buf + start, page_len);
 }
+
+static ssize_t write_keymap_cursor(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                                   const void *buf, uint16_t len, uint16_t offset, uint8_t flags) {
+    ARG_UNUSED(conn);
+    ARG_UNUSED(attr);
+    ARG_UNUSED(flags);
+
+    if (offset != 0) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    if (len != sizeof(uint16_t)) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+
+    uint16_t requested;
+    memcpy(&requested, buf, sizeof(requested));
+
+    ensure_keymap_payload();
+    /* An offset exactly at the end is legal and yields an empty page, which the
+     * host uses as the loop terminator. Anything past it is a host bug — reject
+     * loudly instead of silently wrapping. */
+    if (requested > keymap_data_len) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+
+    keymap_page_offset = requested;
+    return len;
+}
+
+/* A stale cursor would make a host that does not know about AA7 silently read
+ * page N instead of page 0, so reset it whenever a link drops. */
+static void keymap_cursor_reset_on_disconnect(struct bt_conn *conn, uint8_t reason) {
+    ARG_UNUSED(conn);
+    ARG_UNUSED(reason);
+    keymap_page_offset = 0;
+}
+
+BT_CONN_CB_DEFINE(keymap_cursor_conn_cb) = {
+    .disconnected = keymap_cursor_reset_on_disconnect,
+};
 
 #endif /* CONFIG_ZMK_KEYBEACON_KEYMAP */
 
@@ -695,6 +826,10 @@ BT_GATT_SERVICE_DEFINE(keybeacon_svc,
                            BT_GATT_CHRC_READ,
                            BT_GATT_PERM_READ,
                            read_keymap_data, NULL, NULL),
+    BT_GATT_CHARACTERISTIC(KEYBEACON_CURSOR_UUID,
+                           BT_GATT_CHRC_WRITE,
+                           BT_GATT_PERM_WRITE,
+                           NULL, write_keymap_cursor, NULL),
 #endif
 );
 
@@ -859,9 +994,6 @@ static int keybeacon_init(void) {
 #if IS_ENABLED(CONFIG_ZMK_KEYBEACON_BATTERY)
     batt_build_payload(batt_payload_cache);
     k_work_schedule(&batt_floor_work, K_SECONDS(1));
-#endif
-#if IS_ENABLED(CONFIG_ZMK_KEYBEACON_KEYMAP)
-    build_keymap_payload();
 #endif
     return 0;
 }

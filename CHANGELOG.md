@@ -19,6 +19,79 @@ All notable changes to the KeyBeacon Zephyr module are documented here. The modu
 Because consumers pin an exact tag, publishing a new version never affects an existing build
 until that consumer bumps its `revision`.
 
+## [1.4.0] — 2026-12-03
+
+**MINOR** release — adds a paged read path for `KeymapData` (AA6), because a single ATT attribute
+value cannot exceed 512 octets and a 38-key / 4-layer keymap already needs 1216.
+
+### Added
+
+- **`AA440AA7` page cursor (WRITE only, 2-byte little-endian byte offset).** A host writes an
+  offset into the `KeymapData` payload, then reads AA6 to receive the 512-byte window starting
+  there, repeating until a page comes back short. One new characteristic, no CCC, no notify.
+- The cursor resets to 0 on disconnect, so a host that does not know about AA7 never inherits a
+  stale offset from a previous session.
+
+### Compatibility
+
+- **Old hosts are unaffected.** Without any AA7 write the cursor stays at 0, so AA6 returns the
+  first 512 bytes — byte-for-byte what KBP 1.3 already did. No existing read changes meaning.
+- **New hosts detect paging by the presence of AA440AA7**, consistent with how KBP already gates
+  on characteristic presence rather than a version field. If AA7 is absent the firmware is
+  pre-1.4 and the payload is truncated at 512 bytes.
+- `KeymapMeta.crc32` still covers the *complete* payload, not the page, so cache validation is
+  unchanged.
+
+### Fixed
+
+- `key_entry` is 12 bytes, not 10. The struct was always 12 (`int16 x,y` + `uint8 w,h` +
+  `int16 r,rx,ry`); only the written contract said 10. A `BUILD_ASSERT` pins the size and the
+  docs are corrected.
+
+### Known limitations
+
+- The page cursor is global rather than per-connection. ZMK exposes one active host connection at
+  a time so this is sufficient in practice; two hosts paging the keymap simultaneously would
+  interleave pages.
+
+## [1.3.2] — 2026-11-28
+
+**PATCH** release — fixes an empty `KeymapData` (AA6) read even though `KeymapMeta` (AA5)
+reported a correct `key_count`. Discovered with `conformance/keymap_probe_macos.py`, which read
+`key_count=38` from AA5 but `0` bytes from AA6 on a live TOTEM.
+
+### Fixed
+
+- **`build_keymap_data` / `build_keymap_meta` layout selection diverged.** `build_keymap_meta`
+  fell back to `ZMK_KEYMAP_LEN` when the selected layout had `keys_len==0`, but `build_keymap_data`
+  used `layout->keys_len` unconditionally. When the *selected* physical layout exposes no keys
+  (e.g. a synthetic layout gets selected over the shield's real one), `key_count` became `0`,
+  `data_size` became `0`, and AA6 returned an empty payload — so the app saw valid meta but no
+  keys and rendered a blank panel. Both now share `pick_keymap_layout()`, which prefers the
+  selected layout but falls back to the first layout that actually has keys, and only then to a
+  synthetic linear layout of `ZMK_KEYMAP_LEN` keys. This also recovers real key coordinates when
+  the real layout exists but was not the selected one.
+
+## [1.3.1] — 2026-11-28
+
+**PATCH** release — fixes the KBP 1.3 `KeymapData` payload introduced in 1.3.0, which rendered
+an empty keymap on the consumer app. No UUID or payload-layout change versus the 1.3.0 contract;
+this makes the implementation actually match that contract.
+
+### Fixed
+
+- **`key_entry` wire size.** `key_entry` is 12 bytes (`int16 x,y,r,rx,ry` + `uint8 w,h`), but
+  `data_size` and the per-key offsets were computed as 10, truncating the trailing keycode block
+  and corrupting app-side parsing. `BUILD_ASSERT`s now pin `sizeof(key_entry)==12` and
+  `sizeof(binding_entry)==5`.
+- **Missing `zmk,physical-layout` fallback.** When a shield defines only a matrix-transform (no
+  physical-layout node), `zmk_physical_layouts_get_selected()` returns `-ENODEV`, so `key_count`
+  was `0` and the entire payload was empty. It now falls back to `ZMK_KEYMAP_LEN`, so bindings are
+  still exposed with a synthetic linear layout.
+- **Init-order race.** The payload was built in `SYS_INIT(..., APPLICATION, ...)`, the same
+  priority as `zmk_physical_layouts_init()`. It is now built lazily on the first GATT read of
+  `KeymapMeta`/`KeymapData`, after all layouts are initialised.
+
 ## [1.2.1] — 2026-11-26
 
 **PATCH** release — fixes the build guard that silently compiled KeyBeacon out of every
