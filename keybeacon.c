@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include <zmk/keymap.h>
+#include <zmk/matrix.h>
 #include <zmk/behavior.h>
 #include <zmk/hid.h>
 #include <zmk/event_manager.h>
@@ -430,6 +431,53 @@ static ssize_t link_slot_read(struct bt_conn *conn, const struct bt_gatt_attr *a
 #endif /* CONFIG_ZMK_KEYBEACON_HOST_LINK */
 
 /* ================================================================== */
+/* Layer enumeration (shared by AA1 and AA5/AA6)                       */
+/* ================================================================== */
+
+/* A layer is reportable when at least one of its bindings resolves to a real
+ * behavior. ZMK always fills `behavior_dev` for a keymap child that has a
+ * `bindings` property; a `status = "reserved"` layer has none, so ZMK expands
+ * its row as `{}` and every entry stays zeroed — behavior_dev == NULL.
+ *
+ * Empty rows need explicit filtering. With CONFIG_ZMK_STUDIO enabled, ZMK sizes
+ * the keymap array over *every* keymap child (KEYMAP_VAR uses
+ * DT_INST_FOREACH_CHILD) but builds the initial layer order from the
+ * status-okay children only (load_stock_keymap_layer_ordering()). A reserved
+ * layer between two real layers keeps its array slot while dropping out of the
+ * order list, so zmk_keymap_layer_index_to_id() resolves that index to the
+ * empty slot and the real layers after it fall outside the index space — the
+ * host then shows a blank layer and every binding reads back as unknown.
+ *
+ * Enumerating layer ids and skipping empty rows reports the layers that
+ * actually carry bindings, in the same id order that &mo/&to/&lt parameters
+ * use. */
+static bool layer_has_bindings(zmk_keymap_layer_id_t id) {
+    for (uint16_t k = 0; k < (uint16_t)ZMK_KEYMAP_LEN; k++) {
+        const struct zmk_behavior_binding *binding =
+            zmk_keymap_get_layer_binding_at_idx(id, (uint8_t)k);
+        if (binding && binding->behavior_dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Writes the reportable layer ids to `out` in ascending order and returns how
+ * many were written. IDs are stable across ZMK Studio layer reordering, so the
+ * host's layer list does not shuffle when the order is changed. */
+static uint8_t collect_layer_ids(uint8_t *out, uint8_t max) {
+    uint8_t n = 0;
+
+    for (uint16_t id = 0; id < ZMK_KEYMAP_LAYERS_LEN && n < max; id++) {
+        if (layer_has_bindings((zmk_keymap_layer_id_t)id)) {
+            out[n++] = (uint8_t)id;
+        }
+    }
+
+    return n;
+}
+
+/* ================================================================== */
 /* AA5/AA6 Keymap characteristics (KBP 1.3)                            */
 /* ================================================================== */
 
@@ -594,17 +642,13 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
     const struct zmk_physical_layout *layout = pick_keymap_layout();
 
     uint8_t key_count = 0;
-    uint8_t layer_count = 0;
+    uint8_t layer_ids[ZMK_KEYMAP_LAYERS_LEN];
+    uint8_t layer_count = collect_layer_ids(layer_ids, ZMK_KEYMAP_LAYERS_LEN);
 
     if (layout && layout->keys_len > 0) {
         key_count = (uint8_t)layout->keys_len;
     } else {
         key_count = (uint8_t)ZMK_KEYMAP_LEN;
-    }
-    for (zmk_keymap_layer_index_t l = 0; ; l++) {
-        zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(l);
-        if (id == ZMK_KEYMAP_LAYER_ID_INVAL) break;
-        layer_count++;
     }
 
     uint16_t data_size = (uint16_t)(sizeof(struct key_entry) * key_count +
@@ -644,7 +688,7 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
     }
 
     for (uint8_t l = 0; l < layer_count; l++) {
-        zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(l);
+        zmk_keymap_layer_id_t id = (zmk_keymap_layer_id_t)layer_ids[l];
         for (uint8_t k = 0; k < key_count; k++) {
             const struct zmk_behavior_binding *binding =
                 zmk_keymap_get_layer_binding_at_idx(id, k);
@@ -668,7 +712,8 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
 
 static uint8_t build_keymap_meta(uint8_t *meta_buf, const uint8_t *data_buf, uint16_t data_len) {
     uint32_t crc = crc32_ieee(data_buf, data_len);
-    uint8_t layer_count = 0;
+    uint8_t layer_ids[ZMK_KEYMAP_LAYERS_LEN];
+    uint8_t layer_count = collect_layer_ids(layer_ids, ZMK_KEYMAP_LAYERS_LEN);
     uint16_t key_count = 0;
 
     const struct zmk_physical_layout *layout = pick_keymap_layout();
@@ -676,12 +721,6 @@ static uint8_t build_keymap_meta(uint8_t *meta_buf, const uint8_t *data_buf, uin
         key_count = (uint16_t)layout->keys_len;
     } else {
         key_count = (uint16_t)ZMK_KEYMAP_LEN;
-    }
-
-    for (zmk_keymap_layer_index_t l = 0; ; l++) {
-        zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(l);
-        if (id == ZMK_KEYMAP_LAYER_ID_INVAL) break;
-        layer_count++;
     }
 
     meta_buf[0] = (uint8_t)(crc & 0xFF);
@@ -694,7 +733,7 @@ static uint8_t build_keymap_meta(uint8_t *meta_buf, const uint8_t *data_buf, uin
 
     uint8_t off = 7;
     for (uint8_t l = 0; l < layer_count; l++) {
-        zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(l);
+        zmk_keymap_layer_id_t id = (zmk_keymap_layer_id_t)layer_ids[l];
         const char *name = zmk_keymap_layer_name(id);
         if (name && name[0]) {
             uint8_t nlen = (uint8_t)strnlen(name, 32);
@@ -835,16 +874,32 @@ BT_GATT_SERVICE_DEFINE(keybeacon_svc,
 );
 
 /* ================================================================== */
-/* AA1 build + notify (v1.0.0 identical logic)                         */
+/* AA1 build + notify (v1.0.0 wire format)                             */
 /* ================================================================== */
 
 static void build_payload(uint8_t *buf, uint8_t *len) {
-    zmk_keymap_layer_index_t idx = zmk_keymap_highest_layer_active();
-    zmk_keymap_layer_id_t id     = zmk_keymap_layer_index_to_id(idx);
-    const char *name             = zmk_keymap_layer_name(id);
-    zmk_mod_flags_t mods         = zmk_hid_get_explicit_mods();
+    uint8_t layer_ids[ZMK_KEYMAP_LAYERS_LEN];
+    uint8_t layer_count = collect_layer_ids(layer_ids, ZMK_KEYMAP_LAYERS_LEN);
 
-    buf[0] = (uint8_t)idx;
+    uint8_t idx = 0;
+    zmk_keymap_layer_id_t id = zmk_keymap_layer_default();
+
+    /* Highest active layer wins, but measured against the reported layer list
+     * (not ZMK's layer order table) so buf[0] always indexes the same list the
+     * host received on AA5/AA6. */
+    for (uint8_t i = layer_count; i > 0; i--) {
+        zmk_keymap_layer_id_t candidate = (zmk_keymap_layer_id_t)layer_ids[i - 1];
+        if (zmk_keymap_layer_active(candidate)) {
+            idx = (uint8_t)(i - 1);
+            id  = candidate;
+            break;
+        }
+    }
+
+    const char *name     = zmk_keymap_layer_name(id);
+    zmk_mod_flags_t mods = zmk_hid_get_explicit_mods();
+
+    buf[0] = idx;
     buf[1] = (uint8_t)mods;
 
     uint8_t name_len = 0;
