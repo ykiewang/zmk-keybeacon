@@ -1,9 +1,9 @@
 ╔══════════════════════════════════════════════════════════════════════╗
-║  zmk-keybeacon 1.4.3 is INCOMPATIBLE with the current ZMK revision   ║
+║  zmk-keybeacon 1.4.4 is INCOMPATIBLE with the current ZMK revision   ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
 Current ZMK:    ec06c63  (/Users/wangyuting19/kbd/zmk-keybeacon/scripts/tests/fixtures/zmk-missing)
-Known-good:    [e844eca2 .. 4dd95d7]  (as of zmk-keybeacon 1.4.3 release)
+Known-good:    [e844eca2 .. 4dd95d7]  (as of zmk-keybeacon 1.4.4 release)
 
 Missing symbol: zmk_endpoints_selected
   Location expected:  /Users/wangyuting19/kbd/zmk-keybeacon/scripts/tests/fixtures/zmk-missing/app/include/zmk/endpoints.h
