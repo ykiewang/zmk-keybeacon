@@ -19,6 +19,24 @@ All notable changes to the KeyBeacon Zephyr module are documented here. The modu
 Because consumers pin an exact tag, publishing a new version never affects an existing build
 until that consumer bumps its `revision`.
 
+## [1.4.4] — 2026-12-05
+
+**PATCH** release — `&kp` bindings now tell the host which HID usage page they live on.
+
+### Fixed
+
+- **`binding_entry.param2` carried nothing for `&kp`.** The keycode ZMK stores in
+  `binding_param1` is 32 bits (`usage_page << 16 | implicit_mods << 24 | usage`), but the
+  firmware truncated it to the 16-bit usage in `param1` and left `param2` zero. Hosts saw
+  `C_VOLUME_UP` and `C_PLAY_PAUSE` as the same numbers as `KP_8`-family keyboard usages and
+  rendered raw hex. For `&kp` only, `param2` is now `(mods << 8) | page`, so a host can label
+  `C_VOL_UP`, `LC(PAGE_UP)` and friends without guessing. `param2 = 0` keeps the pre-1.4.4
+  meaning ("page not reported"), so old hosts and new firmware stay compatible in both
+  directions.
+- `&mt` / `&lt` taps still report the tap keycode in `param2`; those behaviors have no room
+  for the page without dropping the tap usage, so the host keeps its keyboard-page guess for
+  them.
+
 ## [1.4.3] — 2026-12-05
 
 **PATCH** release — a `status = "reserved"` keymap layer no longer swallows the layers defined

@@ -696,7 +696,18 @@ static uint16_t build_keymap_data(uint8_t *buf, uint16_t max_len) {
             if (binding) {
                 be.behavior_id = kbp_behavior_id_from_dev(binding->behavior_dev);
                 be.param1 = (uint16_t)binding->param1;
-                be.param2 = (uint16_t)binding->param2;
+                /* KBP 1.4.4: for &kp, param2 carries the usage page and the
+                 * implicit modifiers ZMK packs above the 16-bit usage
+                 * (page << 16, mods << 24), so hosts can label C_VOL_UP or
+                 * LC(PAGE_UP) instead of showing a bare usage or guessing.
+                 * param2 = (mods << 8) | page; 0 means "not reported".
+                 * mt/lt tap keys already pack a full keycode in param2 and
+                 * cannot carry this without losing the tap usage. */
+                if (be.behavior_id == KBP_BHV_KP) {
+                    be.param2 = (uint16_t)((binding->param1 >> 16) & 0xFFFF);
+                } else {
+                    be.param2 = (uint16_t)binding->param2;
+                }
             } else {
                 be.behavior_id = KBP_BHV_UNKNOWN;
                 be.param1 = 0;
